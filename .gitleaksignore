@@ -1,0 +1,4 @@
+# False positive: DefaultClientID is the public OAuth client identifier of the
+# Kimi Code device-code flow (a public client has no secret); the same string is
+# hardcoded in the published TypeScript client (packages/oauth/src/constants.ts).
+5a6c04a890b79bacfb77005b41440a29afb63b1c:pkg/oauth/refresh_client.go:generic-api-key:19
