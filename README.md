@@ -28,6 +28,150 @@ go build -o kimi-oauth-proxy ./cmd/kimi-oauth-proxy
 Then point your client at `http://127.0.0.1:8463/v1/...` — any
 `Authorization` header you send is replaced by the proxy.
 
+## Client configuration
+
+```mermaid
+flowchart LR
+    subgraph clients [Clients]
+        C1[Codex CLI<br>Responses API]
+        C2[Claude Code<br>Anthropic API]
+        C3[OpenCode<br>Chat Completions]
+        C4[crush<br>Chat Completions]
+    end
+    P[kimi-oauth-proxy<br>127.0.0.1:8463<br>injects fresh OAuth bearer]
+    K[api.kimi.com/coding]
+    F[~/.kimi-code/<br>credentials + refresh lock]
+    KC[kimi CLI<br>OAuth owner]
+
+    C1 -->|POST /v1/responses<br>translated by shim| P
+    C2 -->|POST /v1/messages<br>verbatim| P
+    C3 -->|POST /v1/chat/completions<br>verbatim| P
+    C4 -->|POST /v1/chat/completions<br>verbatim| P
+    P -->|Authorization: Bearer| K
+    P <-->|read + refresh under lock| F
+    KC <-->|shared token file, same lock| F
+```
+
+All four clients share the single `kimi` CLI login through the proxy; a
+placeholder API key is fine everywhere, since the proxy replaces client
+credentials upstream (`Authorization` is overwritten, `X-Api-Key` is
+dropped).
+
+### Codex CLI
+
+```toml
+# ~/.codex/config.toml
+model = "k3"
+model_provider = "kimi"
+
+[model_providers.kimi]
+name = "Kimi Code (OAuth via local proxy)"
+base_url = "http://127.0.0.1:8463/v1"
+wire_api = "responses"
+```
+
+Codex speaks only the Responses API, so its traffic goes through the
+`/v1/responses` shim (below), and its model metadata through the
+`/v1/models` translation.
+
+### Claude Code
+
+```json
+// ~/.claude/settings.json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8463",
+    "ANTHROPIC_API_KEY": "managed-by-kimi-oauth-proxy",
+    "ANTHROPIC_MODEL": "k3[1m]",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL": "k3[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "k3[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "k3[1m]",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "k3[1m]",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "k3[1m]",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1048576",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1048576"
+  }
+}
+```
+
+Claude Code talks to the upstream's native Anthropic endpoint verbatim;
+`k3[1m]` selects the 1M-context variant.
+
+### OpenCode
+
+```json
+// ~/.config/opencode/opencode.json
+{
+  "model": "kimi/k3",
+  "provider": {
+    "kimi": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Kimi Code (OAuth via local proxy)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8463/v1",
+        "apiKey": "managed-by-kimi-oauth-proxy"
+      },
+      "models": {
+        "k3": {
+          "name": "Kimi K3",
+          "limit": { "context": 1048576, "output": 65536 }
+        }
+      }
+    }
+  }
+}
+```
+
+### crush
+
+```json
+// ~/.config/crush/crush.json
+{
+  "providers": {
+    "kimi": {
+      "name": "Kimi Code (OAuth via local proxy)",
+      "type": "openai",
+      "base_url": "http://127.0.0.1:8463/v1",
+      "api_key": "managed-by-kimi-oauth-proxy",
+      "models": [
+        {
+          "id": "k3",
+          "name": "Kimi K3",
+          "context_window": 1048576,
+          "default_max_tokens": 65536,
+          "can_reason": true,
+          "supports_attachments": true
+        }
+      ]
+    }
+  },
+  "models": {
+    "large": { "model": "k3", "provider": "kimi", "max_tokens": 65536 },
+    "small": { "model": "k3", "provider": "kimi", "max_tokens": 8192 }
+  }
+}
+```
+
+## Capability matrix
+
+| Capability | Codex CLI | Claude Code | OpenCode | crush |
+|---|---|---|---|---|
+| Transport through the proxy | Responses API shim | Anthropic API, verbatim | Chat Completions, verbatim | Chat Completions, verbatim |
+| Text + SSE streaming | ✓ | ✓ | ✓ | ✓ |
+| Tool calls (incl. parallel) | ✓ | ✓ native | ✓ | ✓ |
+| 1M context (k3) | ✓ via translated metadata | ✓ `k3[1m]` + env | ✓ declared | ✓ declared |
+| Reasoning stream | ✓ mapped to reasoning items | ✓ native thinking blocks | ✓ delivered* | ✓ delivered* |
+| Reasoning effort control | ✗ (upstream default `max`) | ✓ `/effort` | ✗ | ✗ |
+| Image input | ✗ (dropped by shim) | expected ✓* | untested | untested |
+| Video input | ✗ | ✗ | ✗ | ✗ |
+| Built-in web-search tool | ✗ (dropped by shim) | n/a | n/a | n/a |
+
+\* expected/delivered but not yet exercised end-to-end in this
+deployment. Reasoning effort on the codex path is intentionally not
+forwarded today (`supports_reasoning_summaries: false` keeps codex from
+putting `reasoning.effort` on the wire, so the upstream applies its own
+default `max`); the shim maps it when that policy changes.
+
 ## `/v1/responses` shim (Codex CLI)
 
 `POST /v1/responses` is **not** proxied verbatim: the upstream has no
@@ -36,20 +180,8 @@ chat completions call and translates the chunks back to Responses SSE
 events, so codex-cli (`wire_api = "responses"`) works end to end —
 including function calls (namespace tools are flattened to
 `<namespace>-<name>` on the way out and split back on the way in, since
-the upstream rejects dots in tool names).
-
-Codex CLI config example:
-
-```toml
-# ~/.codex/config.toml
-model = "k3"
-model_provider = "kimi"
-
-[model_providers.kimi]
-name = "kimi"
-base_url = "http://127.0.0.1:8463/v1"
-wire_api = "responses"
-```
+the upstream rejects dots in tool names). Configuration: see
+[Client configuration](#client-configuration).
 
 ## `/v1/models` translation (Codex CLI)
 
